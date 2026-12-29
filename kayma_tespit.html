@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Kayma Tespit (IMU v3 - Sadece Kayma)</title>
+  <title>Kayma Tespit (IMU v3.1 - Konsensüs &amp; Hücre)</title>
   <style>
     body {
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -44,6 +44,7 @@
       border-radius: 8px;
     }
     .metric span { display: block; color: #94a3b8; font-size: 0.75rem; }
+    .metric.highlight { border: 1px solid #38bdf8; }
     button {
       width: 100%;
       padding: 12px;
@@ -58,6 +59,7 @@
     .btn-stop { background: #dc2626; color: #fff; }
     .btn-dl { background: #059669; color: #fff; }
     .btn-cal { background: #475569; color: #fff; }
+    .btn-clear { background: #334155; color: #cbd5e1; }
     .row { display: flex; gap: 8px; margin-top: 8px; }
     .row > div { flex: 1; }
     .row input {
@@ -71,11 +73,21 @@
     }
     label { font-size: 0.8rem; color: #cbd5e1; display: block; margin-top: 6px; }
     .note { font-size: 0.78rem; color: #94a3b8; margin-top: 8px; }
+    .cell-list {
+      margin-top: 8px;
+      font-size: 0.8rem;
+      color: #bae6fd;
+      background: #0f172a;
+      padding: 8px;
+      border-radius: 8px;
+      max-height: 110px;
+      overflow-y: auto;
+    }
   </style>
 </head>
 <body>
   <div class="card">
-    <h1>Kayma Tespit v3 (Sadece Kayma)</h1>
+    <h1>Kayma Tespit v3.1 (Sadece Kayma + Konsensüs)</h1>
     <div id="statusBox" class="status">HAZIR</div>
 
     <div class="grid">
@@ -83,17 +95,22 @@
       <div class="metric"><span>Savrulma / Yaw (°/s)</span><b id="yawVal">0.00</b></div>
       <div class="metric"><span>Kayma Skoru (0–1)</span><b id="scoreVal">0.00</b></div>
       <div class="metric"><span>Kayıtlı Örnek</span><b id="countVal">0</b></div>
+      <div class="metric"><span>Aktif Hücre / GPS ±m</span><b id="cellVal">- / -</b></div>
+      <div class="metric highlight"><span>Onaylanan Kaygan Bölge</span><b id="confirmedVal">0</b></div>
     </div>
+
+    <div id="confirmedList" class="cell-list">Onaylanan bölge yok (henüz N eşiğine ulaşılmadı).</div>
 
     <button id="btnStart" class="btn-start">Sensörleri Başlat &amp; Kaydet</button>
     <button id="btnCal" class="btn-cal">İvme + Jiroskop Kalibre Et</button>
     <button id="btnStop" class="btn-stop" style="display:none;">Durdur</button>
     <button id="btnDownload" class="btn-dl">CSV Olarak İndir</button>
-    <div class="note">Çukur/kasis ve fren/eğim uyarıları gizlidir; yalnızca darbe/eğim anlarında yanlış kayma alarmını bastırmak için arka planda filtre uygulanır.</div>
+    <button id="btnClearConsensus" class="btn-clear">Yerel Konsensüs Kuyruğunu Sıfırla</button>
+    <div class="note">Çukur/kasis ve fren/eğim uyarıları gizlidir; yalnızca maskeleme için iç filtre çalışır. Aynı araç aynı hücrede cooldown süresi içinde 1 oy sayılır.</div>
   </div>
 
   <div class="card">
-    <h1 style="font-size:1rem;">Kayma Eşik &amp; Filtre Ayarları</h1>
+    <h1 style="font-size:1rem;">Kayma, GPS &amp; Konsensüs Ayarları</h1>
     <div class="row">
       <div>
         <label>Kayma Yanal |ay|</label>
@@ -120,6 +137,26 @@
         <input type="number" id="minDurMs" value="180" step="20" />
       </div>
       <div>
+        <label>Hücre Boyutu (m)</label>
+        <input type="number" id="cellMeters" value="25" step="5" />
+      </div>
+    </div>
+    <div class="row">
+      <div>
+        <label>Maks. GPS Sapması (m)</label>
+        <input type="number" id="maxGpsAcc" value="25" step="5" />
+      </div>
+      <div>
+        <label>Onay Eşiği (N Araç)</label>
+        <input type="number" id="consensusN" value="3" min="1" step="1" />
+      </div>
+    </div>
+    <div class="row">
+      <div>
+        <label>Pencere (dk)</label>
+        <input type="number" id="windowMin" value="30" min="1" step="5" />
+      </div>
+      <div>
         <label>Etiket (CSV)</label>
         <input type="text" id="runLabel" value="kayma_test" />
       </div>
@@ -140,18 +177,125 @@
     let slipStart = null;
     let bumpMaskUntil = 0;
 
-    let gps = { lat: "", lon: "", speed: "" };
+    let gps = { lat: "", lon: "", speed: "", acc: null };
     let geoId = null;
+
+    const COOLDOWN_MS = 60 * 1000;
+    const STORAGE_KEY = "imu_slip_consensus_events_v1";
+
+    const vehicleId = (() => {
+      const existing = localStorage.getItem("imu_vehicle_id_v1");
+      if (existing) return existing;
+      const created = "VEH_" + Math.random().toString(36).slice(2, 8).toUpperCase();
+      localStorage.setItem("imu_vehicle_id_v1", created);
+      return created;
+    })();
 
     const statusBox = document.getElementById("statusBox");
     const ayVal = document.getElementById("ayVal");
     const yawVal = document.getElementById("yawVal");
     const scoreVal = document.getElementById("scoreVal");
     const countVal = document.getElementById("countVal");
+    const cellVal = document.getElementById("cellVal");
+    const confirmedVal = document.getElementById("confirmedVal");
+    const confirmedList = document.getElementById("confirmedList");
 
     function setStatus(text, cls) {
       statusBox.textContent = text;
       statusBox.className = "status " + (cls || "");
+    }
+
+    function toGridCell(latStr, lonStr, meters) {
+      const lat = parseFloat(latStr);
+      const lon = parseFloat(lonStr);
+      if (Number.isNaN(lat) || Number.isNaN(lon)) return "";
+      const size = Math.max(5, meters || 25);
+      const latDeg = size / 111320;
+      const cosLat = Math.max(0.1, Math.cos((lat * Math.PI) / 180));
+      const lonDeg = size / (111320 * cosLat);
+      const gx = Math.floor(lat / latDeg);
+      const gy = Math.floor(lon / lonDeg);
+      return `G_${gx}_${gy}`;
+    }
+
+    function loadEvents() {
+      try {
+        return JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
+      } catch {
+        return [];
+      }
+    }
+
+    function saveEvents(evList) {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(evList));
+    }
+
+    function recomputeConsensus(now) {
+      const windowMin = Math.max(1, parseFloat(document.getElementById("windowMin").value) || 30);
+      const requiredN = Math.max(1, parseInt(document.getElementById("consensusN").value, 10) || 3);
+      const cutoff = now - windowMin * 60 * 1000;
+
+      const events = loadEvents().filter(ev => ev.ts >= cutoff);
+      saveEvents(events);
+
+      const byCell = new Map();
+      for (const ev of events) {
+        if (!byCell.has(ev.cell_id)) {
+          byCell.set(ev.cell_id, { vehicles: new Set(), scores: [], count: 0 });
+        }
+        const entry = byCell.get(ev.cell_id);
+        entry.vehicles.add(ev.vehicle_id);
+        entry.scores.push(ev.slip_score);
+        entry.count += 1;
+      }
+
+      const confirmed = [];
+      for (const [cellId, entry] of byCell.entries()) {
+        if (entry.vehicles.size >= requiredN) {
+          const avg = entry.scores.reduce((a, b) => a + b, 0) / entry.scores.length;
+          confirmed.push({
+            cellId,
+            vehCount: entry.vehicles.size,
+            avgScore: avg
+          });
+        }
+      }
+
+      confirmed.sort((a, b) => b.vehCount - a.vehCount || b.avgScore - a.avgScore);
+      confirmedVal.textContent = confirmed.length;
+
+      if (confirmed.length === 0) {
+        confirmedList.textContent = `Onaylanan bölge yok (N >= ${requiredN} araç bekleniyor; bu cihaz: ${vehicleId}).`;
+      } else {
+        confirmedList.innerHTML = confirmed
+          .map(c => `<div><b>${c.cellId}</b> — ${c.vehCount} araç (ort. skor ${c.avgScore.toFixed(2)})</div>`)
+          .join("");
+      }
+    }
+
+    function maybeRecordConsensusVote(now, cellId, slipScore) {
+      const maxAcc = parseFloat(document.getElementById("maxGpsAcc").value) || 25;
+      if (!cellId) return false;
+      if (gps.acc === null || Number.isNaN(gps.acc) || gps.acc > maxAcc) return false;
+
+      const events = loadEvents();
+      const recentSameVote = events.find(
+        ev => ev.cell_id === cellId && ev.vehicle_id === vehicleId && (now - ev.ts) < COOLDOWN_MS
+      );
+      if (recentSameVote) return false;
+
+      events.push({
+        ts: now,
+        vehicle_id: vehicleId,
+        cell_id: cellId,
+        lat: gps.lat,
+        lon: gps.lon,
+        acc_m: gps.acc,
+        slip_score: Number(slipScore.toFixed(3))
+      });
+      saveEvents(events);
+      recomputeConsensus(now);
+      return true;
     }
 
     function handleMotion(e) {
@@ -193,8 +337,9 @@
       const bumpMaskThr  = parseFloat(document.getElementById("bumpMaskThr").value) || 4.5;
       const pitchDomProp = parseFloat(document.getElementById("pitchDomRatio").value) || 1.25;
       const minDurMs     = parseFloat(document.getElementById("minDurMs").value) || 180;
+      const cellMeters   = parseFloat(document.getElementById("cellMeters").value) || 25;
+      const maxAcc       = parseFloat(document.getElementById("maxGpsAcc").value) || 25;
 
-      // Çukur/kasis darbesi varsa kısa süre kayma sayımını maskele (ekranda ayrı uyarı yok)
       if (dz >= bumpMaskThr) {
         bumpMaskUntil = now + 250;
         slipStart = null;
@@ -203,21 +348,29 @@
       const isPitchDominant = absPitch > absYaw * pitchDomProp;
       const isMasked = now < bumpMaskUntil || isPitchDominant;
 
-      const ayRatio  = absAy / slipAyThr;
-      const yawRatio = absYaw / (slipYawThr * 0.7);
-      const slipScore = isMasked ? 0 : Math.min(1, Math.min(ayRatio, yawRatio));
+      const slipScore = isMasked
+        ? 0
+        : Math.min(1, Math.min(absAy / slipAyThr, absYaw / (slipYawThr * 0.7)));
+
+      const cellId = toGridCell(gps.lat, gps.lon, cellMeters);
+      const gpsOk = gps.acc !== null && !Number.isNaN(gps.acc) && gps.acc <= maxAcc;
 
       ayVal.textContent    = absAy.toFixed(2);
       yawVal.textContent   = absYaw.toFixed(1);
       scoreVal.textContent = slipScore.toFixed(2);
+      cellVal.textContent  = `${cellId || "-"} / ${gps.acc !== null ? Math.round(gps.acc) + "m" : "-"}`;
 
       let state = "NORMAL";
+      let voteAdded = 0;
 
       if (!isMasked && absAy >= slipAyThr && absYaw >= slipYawThr * 0.7) {
         if (!slipStart) slipStart = now;
         if (now - slipStart >= minDurMs) {
           state = "KAYMA_RISKI";
           setStatus("KAYMA RİSKİ!", "slip");
+          if (maybeRecordConsensusVote(now, cellId, slipScore)) {
+            voteAdded = 1;
+          }
         } else {
           state = "IZLENIYOR";
           setStatus("KAYMA İZLENİYOR...", "watch");
@@ -229,6 +382,7 @@
 
       logs.push({
         ts: now,
+        vehicle_id: vehicleId,
         label: document.getElementById("runLabel").value.trim(),
         ax: ax.toFixed(4),
         ay: ay.toFixed(4),
@@ -237,6 +391,10 @@
         pitch: dPitch.toFixed(3),
         slip_score: slipScore.toFixed(3),
         masked: isMasked ? 1 : 0,
+        cell_id: cellId,
+        gps_acc_m: gps.acc !== null ? gps.acc.toFixed(1) : "",
+        gps_valid: gpsOk ? 1 : 0,
+        vote_added: voteAdded,
         lat: gps.lat,
         lon: gps.lon,
         speed: gps.speed,
@@ -266,12 +424,14 @@
             gps.lat = pos.coords.latitude.toFixed(6);
             gps.lon = pos.coords.longitude.toFixed(6);
             gps.speed = pos.coords.speed !== null ? pos.coords.speed.toFixed(2) : "";
+            gps.acc = typeof pos.coords.accuracy === "number" ? pos.coords.accuracy : null;
           },
           () => {},
           { enableHighAccuracy: true, maximumAge: 1000 }
         );
       }
 
+      recomputeConsensus(Date.now());
       running = true;
       window.addEventListener("devicemotion", handleMotion);
       document.getElementById("btnStart").style.display = "none";
@@ -299,28 +459,35 @@
       setStatus("KALİBRE EDİLDİ", "");
     }
 
+    function clearConsensus() {
+      localStorage.removeItem(STORAGE_KEY);
+      recomputeConsensus(Date.now());
+    }
+
     function downloadCSV() {
       if (logs.length === 0) {
         alert("Henüz kayıt yok.");
         return;
       }
-      const header = "timestamp,label,ax,ay,dz,yaw,pitch,slip_score,masked,lat,lon,speed_ms,state\n";
+      const header = "timestamp,vehicle_id,label,ax,ay,dz,yaw,pitch,slip_score,masked,cell_id,gps_acc_m,gps_valid,vote_added,lat,lon,speed_ms,state\n";
       const rows = logs.map(r =>
-        `${r.ts},${r.label},${r.ax},${r.ay},${r.dz},${r.yaw},${r.pitch},${r.slip_score},${r.masked},${r.lat},${r.lon},${r.speed},${r.state}`
+        `${r.ts},${r.vehicle_id},${r.label},${r.ax},${r.ay},${r.dz},${r.yaw},${r.pitch},${r.slip_score},${r.masked},${r.cell_id},${r.gps_acc_m},${r.gps_valid},${r.vote_added},${r.lat},${r.lon},${r.speed},${r.state}`
       ).join("\n");
       const blob = new Blob([header + rows], { type: "text/csv;charset=utf-8;" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `imu_kayma_v3_${Date.now()}.csv`;
+      a.download = `imu_kayma_v3_1_${Date.now()}.csv`;
       a.click();
       URL.revokeObjectURL(url);
     }
 
+    recomputeConsensus(Date.now());
     document.getElementById("btnStart").addEventListener("click", startSensors);
     document.getElementById("btnStop").addEventListener("click", stopSensors);
     document.getElementById("btnCal").addEventListener("click", calibrate);
     document.getElementById("btnDownload").addEventListener("click", downloadCSV);
+    document.getElementById("btnClearConsensus").addEventListener("click", clearConsensus);
   </script>
 </body>
 </html>
