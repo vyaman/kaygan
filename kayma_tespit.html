@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="tr" >
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kayma & Çukur Tespit (IMU Kaydedici)</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #0f172a;
+      color: #f8fafc;
+      margin: 0;
+      padding: 16px;
+    }
+    .card {
+      background: #1e293b;
+      border-radius: 12px;
+      padding: 16px;
+      margin-bottom: 12px;
+      box-shadow: 0 4px 12px rgba(0,0,0,0.3);
+    }
+    h1 { font-size: 1.2rem; margin: 0 0 8px 0; }
+    .status {
+      font-size: 1.4rem;
+      font-weight: bold;
+      text-align: center;
+      padding: 14px;
+      border-radius: 10px;
+      background: #064e3b;
+      color: #6ee7b7;
+      margin: 10px 0;
+    }
+    .status.bump { background: #78350f; color: #fcd34d; }
+    .status.slip { background: #7f1d1d; color: #fca5a5; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 8px;
+      font-size: 0.9rem;
+    }
+    .metric {
+      background: #0f172a;
+      padding: 8px;
+      border-radius: 8px;
+    }
+    .metric span { display: block; color: #94a3b8; font-size: 0.75rem; }
+    button {
+      width: 100%;
+      padding: 12px;
+      border: none;
+      border-radius: 8px;
+      font-size: 1rem;
+      font-weight: 600;
+      cursor: pointer;
+      margin-top: 8px;
+    }
+    .btn-start { background: #2563eb; color: #fff; }
+    .btn-stop { background: #dc2626; color: #fff; }
+    .btn-dl { background: #059669; color: #fff; }
+    .btn-cal { background: #475569; color: #fff; }
+    .row { display: flex; gap: 8px; margin-top: 8px; }
+    .row input {
+      width: 100%;
+      padding: 6px;
+      border-radius: 6px;
+      border: 1px solid #334155;
+      background: #0f172a;
+      color: #f8fafc;
+    }
+    label { font-size: 0.8rem; color: #cbd5e1; display: block; margin-top: 6px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>IMU Kayma &amp; Çukur Tespit</h1>
+    <div id="statusBox" class="status">HAZIR</div>
+
+    <div class="grid">
+      <div class="metric"><span>Yanal İvme (m/s²)</span><b id="ayVal">0.00</b></div>
+      <div class="metric"><span>Dikey Darbe |Δz| (m/s²)</span><b id="dzVal">0.00</b></div>
+      <div class="metric"><span>Savrulma / Yaw (°/s)</span><b id="yawVal">0.00</b></div>
+      <div class="metric"><span>Kayıtlı Örnek</span><b id="countVal">0</b></div>
+    </div>
+
+    <button id="btnStart" class="btn-start">Sensörleri Başlat &amp; Kaydet</button>
+    <button id="btnCal" class="btn-cal">Bulunduğu Açıyı Kalibre Et (Sıfırla)</button>
+    <button id="btnStop" class="btn-stop" style="display:none;">Durdur</button>
+    <button id="btnDownload" class="btn-dl">CSV Olarak İndir</button>
+  </div>
+
+  <div class="card">
+    <h1 style="font-size:1rem;">Eşik Ayarları (Deney İçin)</h1>
+    <div class="row">
+      <div>
+        <label>Çukur/Kasis Eşiği |Δz|</label>
+        <input type="number" id="bumpThr" value="4.5" step="0.1" />
+      </div>
+      <div>
+        <label>Kayma Yanal Eşiği |ay|</label>
+        <input type="number" id="slipAyThr" value="2.2" step="0.1" />
+      </div>
+    </div>
+    <div class="row">
+      <div>
+        <label>Kayma Yaw Eşiği (°/s)</label>
+        <input type="number" id="slipYawThr" value="18" step="1" />
+      </div>
+      <div>
+        <label>Minimum Süre (ms)</label>
+        <input type="number" id="minDurMs" value="180" step="20" />
+      </div>
+    </div>
+    <label style="margin-top:8px;">Etiket (CSV için):
+      <input type="text" id="runLabel" value="kontrol_kuru" style="width:100%;padding:6px;margin-top:4px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:#f8fafc;" />
+    </label>
+  </div>
+
+  <script>
+    let running = false;
+    let logs = [];
+    let offset = { x: 0, y: 0, z: 0 };
+    let lastSample = { x: 0, y: 0, z: 0, yaw: 0 };
+    let gZ = 9.81; // Düşük geçiren yerçekimi tahmini (Z ekseni)
+    let slipStart = null;
+    let gps = { lat: "", lon: "", speed: "" };
+    let geoId = null;
+
+    const statusBox = document.getElementById("statusBox");
+    const ayVal = document.getElementById("ayVal");
+    const dzVal = document.getElementById("dzVal");
+    const yawVal = document.getElementById("yawVal");
+    const countVal = document.getElementById("countVal");
+
+    function setStatus(text, cls) {
+      statusBox.textContent = text;
+      statusBox.className = "status " + (cls || "");
+    }
+
+    function handleMotion(e) {
+      if (!running) return;
+      const now = Date.now();
+      const accG = e.accelerationIncludingGravity || { x: 0, y: 0, z: 0 };
+      const accL = e.acceleration || { x: null, y: null, z: null };
+      const rot = e.rotationRate || { alpha: 0, beta: 0, gamma: 0 };
+
+      // Lineer ivme varsa onu kullan, yoksa yerçekimi dahil olandan basit filtre
+      const rawX = accL.x !== null ? accL.x : (accG.x || 0);
+      const rawY = accL.y !== null ? accL.y : (accG.y || 0);
+      const rawZ = accL.z !== null ? accL.z : ((accG.z || 0) - gZ);
+
+      // Yerçekimi bileşenini yavaşça güncelle (α = 0.92)
+      if (accL.z === null && accG.z !== null) {
+        gZ = 0.92 * gZ + 0.08 * accG.z;
+      }
+
+      lastSample = { x: rawX, y: rawY, z: rawZ, yaw: rot.alpha || 0 };
+
+      const ax = rawX - offset.x;
+      const ay = rawY - offset.y;
+      const dz = Math.abs(rawZ - offset.z);
+      const yaw = Math.abs(rot.alpha || 0);
+
+      ayVal.textContent = ay.toFixed(2);
+      dzVal.textContent = dz.toFixed(2);
+      yawVal.textContent = yaw.toFixed(1);
+
+      const bumpThr = parseFloat(document.getElementById("bumpThr").value) || 4.5;
+      const slipAyThr = parseFloat(document.getElementById("slipAyThr").value) || 2.2;
+      const slipYawThr = parseFloat(document.getElementById("slipYawThr").value) || 18;
+      const minDurMs = parseFloat(document.getElementById("minDurMs").value) || 180;
+
+      let state = "NORMAL";
+      if (dz >= bumpThr) {
+        state = "CUKUR_KASIS";
+        slipStart = null;
+        setStatus("ÇUKUR / KASİS", "bump");
+      } else if (Math.abs(ay) >= slipAyThr || yaw >= slipYawThr) {
+        if (!slipStart) slipStart = now;
+        if (now - slipStart >= minDurMs) {
+          state = "KAYMA_RISKI";
+          setStatus("KAYMA RİSKİ!", "slip");
+        } else {
+          state = "ADAY_KAYMA";
+          setStatus("İZLENİYOR...", "");
+        }
+      } else {
+        slipStart = null;
+        setStatus("NORMAL", "");
+      }
+
+      logs.push({
+        ts: now,
+        label: document.getElementById("runLabel").value.trim(),
+        ax: ax.toFixed(4),
+        ay: ay.toFixed(4),
+        dz: dz.toFixed(4),
+        yaw: (rot.alpha || 0).toFixed(3),
+        lat: gps.lat,
+        lon: gps.lon,
+        speed: gps.speed,
+        state: state
+      });
+
+      countVal.textContent = logs.length;
+    }
+
+    async function startSensors() {
+      // iOS 13+ izin kontrolü
+      if (typeof DeviceMotionEvent !== "undefined" && typeof DeviceMotionEvent.requestPermission === "function") {
+        try {
+          const perm = await DeviceMotionEvent.requestPermission();
+          if (perm !== "granted") {
+            alert("Hareket sensörü izni verilmedi.");
+            return;
+          }
+        } catch (err) {
+          alert("İzin hatası: " + err.message);
+          return;
+        }
+      }
+
+      if (navigator.geolocation) {
+        geoId = navigator.geolocation.watchPosition(
+          pos => {
+            gps.lat = pos.coords.latitude.toFixed(6);
+            gps.lon = pos.coords.longitude.toFixed(6);
+            gps.speed = pos.coords.speed !== null ? pos.coords.speed.toFixed(2) : "";
+          },
+          () => {},
+          { enableHighAccuracy: true, maximumAge: 1000 }
+        );
+      }
+
+      running = true;
+      window.addEventListener("devicemotion", handleMotion);
+      document.getElementById("btnStart").style.display = "none";
+      document.getElementById("btnStop").style.display = "block";
+      setStatus("KAYITTA", "");
+    }
+
+
+    function stopSensors() {
+      running = false;
+      window.removeEventListener("devicemotion", handleMotion);
+      if (geoId !== null && navigator.geolocation) {
+        navigator.geolocation.clearWatch(geoId);
+        geoId = null;
+      }
+      document.getElementById("btnStart").style.display = "block";
+      document.getElementById("btnStop").style.display = "none";
+      setStatus("DURDURULDU", "");
+    }
+
+    function calibrate() {
+      offset.x = lastSample.x;
+      offset.y = lastSample.y;
+      offset.z = lastSample.z;
+      setStatus("KALİBRE EDİLDİ", "");
+    }
+
+    function downloadCSV() {
+      if (logs.length === 0) {
+        alert("Henüz kayıt yok.");
+        return;
+      }
+
+      const header = "timestamp,label,ax,ay,dz,yaw,lat,lon,speed_ms,state\n";
+      const rows = logs.map(r =>
+        `${r.ts},${r.label},${r.ax},${r.ay},${r.dz},${r.yaw},${r.lat},${r.lon},${r.speed},${r.state}`
+      ).join("\n");
+      const blob = new Blob([header + rows], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `imu_kayma_${Date.now()}.csv`;
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+
+    document.getElementById("btnStart").addEventListener("click", startSensors);
+    document.getElementById("btnStop").addEventListener("click", stopSensors);
+    document.getElementById("btnCal").addEventListener("click", calibrate);
+    document.getElementById("btnDownload").addEventListener("click", downloadCSV);
+  </script>
+</body>
+
+</html>
