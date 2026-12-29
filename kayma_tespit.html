@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="tr" >
+<html lang="tr">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Kayma & Çukur Tespit (IMU Kaydedici)</title>
+  <title>Kayma, Fren &amp; Çukur Tespit (IMU Kaydedici v2)</title>
   <style>
     body {
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -21,7 +21,7 @@
     }
     h1 { font-size: 1.2rem; margin: 0 0 8px 0; }
     .status {
-      font-size: 1.4rem;
+      font-size: 1.35rem;
       font-weight: bold;
       text-align: center;
       padding: 14px;
@@ -31,6 +31,7 @@
       margin: 10px 0;
     }
     .status.bump { background: #78350f; color: #fcd34d; }
+    .status.brake { background: #1e3a8a; color: #93c5fd; }
     .status.slip { background: #7f1d1d; color: #fca5a5; }
     .grid {
       display: grid;
@@ -59,8 +60,10 @@
     .btn-dl { background: #059669; color: #fff; }
     .btn-cal { background: #475569; color: #fff; }
     .row { display: flex; gap: 8px; margin-top: 8px; }
+    .row > div { flex: 1; }
     .row input {
       width: 100%;
+      box-sizing: border-box;
       padding: 6px;
       border-radius: 6px;
       border: 1px solid #334155;
@@ -68,42 +71,56 @@
       color: #f8fafc;
     }
     label { font-size: 0.8rem; color: #cbd5e1; display: block; margin-top: 6px; }
+    .note { font-size: 0.78rem; color: #94a3b8; margin-top: 8px; }
   </style>
 </head>
 <body>
   <div class="card">
-    <h1>IMU Kayma &amp; Çukur Tespit</h1>
+    <h1>IMU Kayma, Fren &amp; Çukur Tespit v2</h1>
     <div id="statusBox" class="status">HAZIR</div>
 
     <div class="grid">
-      <div class="metric"><span>Yanal İvme (m/s²)</span><b id="ayVal">0.00</b></div>
+      <div class="metric"><span>Yanal İvme |ay| (m/s²)</span><b id="ayVal">0.00</b></div>
       <div class="metric"><span>Dikey Darbe |Δz| (m/s²)</span><b id="dzVal">0.00</b></div>
       <div class="metric"><span>Savrulma / Yaw (°/s)</span><b id="yawVal">0.00</b></div>
+      <div class="metric"><span>Yunuslama / Pitch (°/s)</span><b id="pitchVal">0.00</b></div>
+      <div class="metric"><span>Yalpalama / Roll (°/s)</span><b id="rollVal">0.00</b></div>
       <div class="metric"><span>Kayıtlı Örnek</span><b id="countVal">0</b></div>
     </div>
 
     <button id="btnStart" class="btn-start">Sensörleri Başlat &amp; Kaydet</button>
-    <button id="btnCal" class="btn-cal">Bulunduğu Açıyı Kalibre Et (Sıfırla)</button>
+    <button id="btnCal" class="btn-cal">İvme + Jiroskop Kalibre Et</button>
     <button id="btnStop" class="btn-stop" style="display:none;">Durdur</button>
     <button id="btnDownload" class="btn-dl">CSV Olarak İndir</button>
+    <div class="note">Not: Kayma riski için yanal ivme ve savrulma birlikte/uyumlu değerlendirilir; baskın yunuslama (pitch) FREN_EGIM olarak ayrılır.</div>
   </div>
 
   <div class="card">
-    <h1 style="font-size:1rem;">Eşik Ayarları (Deney İçin)</h1>
+    <h1 style="font-size:1rem;">Eşik &amp; Ayrım Ayarları</h1>
     <div class="row">
       <div>
-        <label>Çukur/Kasis Eşiği |Δz|</label>
+        <label>Çukur/Kasis |Δz|</label>
         <input type="number" id="bumpThr" value="4.5" step="0.1" />
       </div>
       <div>
-        <label>Kayma Yanal Eşiği |ay|</label>
+        <label>Kayma Yanal |ay|</label>
         <input type="number" id="slipAyThr" value="2.2" step="0.1" />
       </div>
     </div>
     <div class="row">
       <div>
-        <label>Kayma Yaw Eşiği (°/s)</label>
+        <label>Kayma Yaw (°/s)</label>
         <input type="number" id="slipYawThr" value="18" step="1" />
+      </div>
+      <div>
+        <label>Fren/Eğim Pitch (°/s)</label>
+        <input type="number" id="pitchThr" value="20" step="1" />
+      </div>
+    </div>
+    <div class="row">
+      <div>
+        <label>Pitch Baskınlık Oranı</label>
+        <input type="number" id="pitchDomRatio" value="1.25" step="0.05" />
       </div>
       <div>
         <label>Minimum Süre (ms)</label>
@@ -111,17 +128,24 @@
       </div>
     </div>
     <label style="margin-top:8px;">Etiket (CSV için):
-      <input type="text" id="runLabel" value="kontrol_kuru" style="width:100%;padding:6px;margin-top:4px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:#f8fafc;" />
+      <input type="text" id="runLabel" value="kontrol_kuru" style="width:100%;box-sizing:border-box;padding:6px;margin-top:4px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:#f8fafc;" />
     </label>
   </div>
 
   <script>
     let running = false;
     let logs = [];
+
     let offset = { x: 0, y: 0, z: 0 };
-    let lastSample = { x: 0, y: 0, z: 0, yaw: 0 };
-    let gZ = 9.81; // Düşük geçiren yerçekimi tahmini (Z ekseni)
+    let rotOffset = { alpha: 0, beta: 0, gamma: 0 };
+
+    let lastRawAcc = { x: 0, y: 0, z: 0 };
+    let lastRawRot = { alpha: 0, beta: 0, gamma: 0 };
+
+    let gZ = 9.81;
     let slipStart = null;
+    let brakeStart = null;
+
     let gps = { lat: "", lon: "", speed: "" };
     let geoId = null;
 
@@ -129,6 +153,8 @@
     const ayVal = document.getElementById("ayVal");
     const dzVal = document.getElementById("dzVal");
     const yawVal = document.getElementById("yawVal");
+    const pitchVal = document.getElementById("pitchVal");
+    const rollVal = document.getElementById("rollVal");
     const countVal = document.getElementById("countVal");
 
     function setStatus(text, cls) {
@@ -139,52 +165,84 @@
     function handleMotion(e) {
       if (!running) return;
       const now = Date.now();
+
       const accG = e.accelerationIncludingGravity || { x: 0, y: 0, z: 0 };
       const accL = e.acceleration || { x: null, y: null, z: null };
       const rot = e.rotationRate || { alpha: 0, beta: 0, gamma: 0 };
 
-      // Lineer ivme varsa onu kullan, yoksa yerçekimi dahil olandan basit filtre
       const rawX = accL.x !== null ? accL.x : (accG.x || 0);
       const rawY = accL.y !== null ? accL.y : (accG.y || 0);
       const rawZ = accL.z !== null ? accL.z : ((accG.z || 0) - gZ);
 
-      // Yerçekimi bileşenini yavaşça güncelle (α = 0.92)
       if (accL.z === null && accG.z !== null) {
         gZ = 0.92 * gZ + 0.08 * accG.z;
       }
 
-      lastSample = { x: rawX, y: rawY, z: rawZ, yaw: rot.alpha || 0 };
+      const rawAlpha = rot.alpha || 0;
+      const rawBeta  = rot.beta  || 0;
+      const rawGamma = rot.gamma || 0;
+
+      lastRawAcc = { x: rawX, y: rawY, z: rawZ };
+      lastRawRot = { alpha: rawAlpha, beta: rawBeta, gamma: rawGamma };
 
       const ax = rawX - offset.x;
       const ay = rawY - offset.y;
       const dz = Math.abs(rawZ - offset.z);
-      const yaw = Math.abs(rot.alpha || 0);
 
-      ayVal.textContent = ay.toFixed(2);
-      dzVal.textContent = dz.toFixed(2);
-      yawVal.textContent = yaw.toFixed(1);
+      const dYaw   = rawAlpha - rotOffset.alpha;
+      const dPitch = rawBeta  - rotOffset.beta;
+      const dRoll  = rawGamma - rotOffset.gamma;
 
-      const bumpThr = parseFloat(document.getElementById("bumpThr").value) || 4.5;
-      const slipAyThr = parseFloat(document.getElementById("slipAyThr").value) || 2.2;
-      const slipYawThr = parseFloat(document.getElementById("slipYawThr").value) || 18;
-      const minDurMs = parseFloat(document.getElementById("minDurMs").value) || 180;
+      const absAy    = Math.abs(ay);
+      const absYaw   = Math.abs(dYaw);
+      const absPitch = Math.abs(dPitch);
+      const absRoll  = Math.abs(dRoll);
+
+      ayVal.textContent    = absAy.toFixed(2);
+      dzVal.textContent    = dz.toFixed(2);
+      yawVal.textContent   = absYaw.toFixed(1);
+      pitchVal.textContent = absPitch.toFixed(1);
+      rollVal.textContent  = absRoll.toFixed(1);
+
+      const bumpThr      = parseFloat(document.getElementById("bumpThr").value) || 4.5;
+      const slipAyThr    = parseFloat(document.getElementById("slipAyThr").value) || 2.2;
+      const slipYawThr   = parseFloat(document.getElementById("slipYawThr").value) || 18;
+      const pitchThr     = parseFloat(document.getElementById("pitchThr").value) || 20;
+      const pitchDomProp = parseFloat(document.getElementById("pitchDomRatio").value) || 1.25;
+      const minDurMs     = parseFloat(document.getElementById("minDurMs").value) || 180;
+
+      const isPitchDominant = absPitch > absYaw * pitchDomProp;
 
       let state = "NORMAL";
-      if (dz >= bumpThr) {
+
+      if (dz >= bumpThr && absPitch < pitchThr) {
         state = "CUKUR_KASIS";
         slipStart = null;
+        brakeStart = null;
         setStatus("ÇUKUR / KASİS", "bump");
-      } else if (Math.abs(ay) >= slipAyThr || yaw >= slipYawThr) {
+      } else if (isPitchDominant && absPitch >= pitchThr) {
+        if (!brakeStart) brakeStart = now;
+        slipStart = null;
+        if (now - brakeStart >= minDurMs) {
+          state = "FREN_EGIM";
+          setStatus("FREN / EĞİM", "brake");
+        } else {
+          state = "ADAY_FREN";
+          setStatus("EĞİM İZLENİYOR...", "brake");
+        }
+      } else if (!isPitchDominant && (absAy >= slipAyThr && absYaw >= slipYawThr * 0.7)) {
         if (!slipStart) slipStart = now;
+        brakeStart = null;
         if (now - slipStart >= minDurMs) {
           state = "KAYMA_RISKI";
           setStatus("KAYMA RİSKİ!", "slip");
         } else {
           state = "ADAY_KAYMA";
-          setStatus("İZLENİYOR...", "");
+          setStatus("KAYMA İZLENİYOR...", "");
         }
       } else {
         slipStart = null;
+        brakeStart = null;
         setStatus("NORMAL", "");
       }
 
@@ -194,7 +252,9 @@
         ax: ax.toFixed(4),
         ay: ay.toFixed(4),
         dz: dz.toFixed(4),
-        yaw: (rot.alpha || 0).toFixed(3),
+        yaw: dYaw.toFixed(3),
+        pitch: dPitch.toFixed(3),
+        roll: dRoll.toFixed(3),
         lat: gps.lat,
         lon: gps.lon,
         speed: gps.speed,
@@ -205,7 +265,6 @@
     }
 
     async function startSensors() {
-      // iOS 13+ izin kontrolü
       if (typeof DeviceMotionEvent !== "undefined" && typeof DeviceMotionEvent.requestPermission === "function") {
         try {
           const perm = await DeviceMotionEvent.requestPermission();
@@ -238,7 +297,6 @@
       setStatus("KAYITTA", "");
     }
 
-
     function stopSensors() {
       running = false;
       window.removeEventListener("devicemotion", handleMotion);
@@ -252,10 +310,11 @@
     }
 
     function calibrate() {
-      offset.x = lastSample.x;
-      offset.y = lastSample.y;
-      offset.z = lastSample.z;
-      setStatus("KALİBRE EDİLDİ", "");
+      offset = { ...lastRawAcc };
+      rotOffset = { ...lastRawRot };
+      slipStart = null;
+      brakeStart = null;
+      setStatus("KALİBRE EDİLDİ (IMU+GYRO)", "");
     }
 
     function downloadCSV() {
@@ -263,16 +322,15 @@
         alert("Henüz kayıt yok.");
         return;
       }
-
-      const header = "timestamp,label,ax,ay,dz,yaw,lat,lon,speed_ms,state\n";
+      const header = "timestamp,label,ax,ay,dz,yaw,pitch,roll,lat,lon,speed_ms,state\n";
       const rows = logs.map(r =>
-        `${r.ts},${r.label},${r.ax},${r.ay},${r.dz},${r.yaw},${r.lat},${r.lon},${r.speed},${r.state}`
+        `${r.ts},${r.label},${r.ax},${r.ay},${r.dz},${r.yaw},${r.pitch},${r.roll},${r.lat},${r.lon},${r.speed},${r.state}`
       ).join("\n");
       const blob = new Blob([header + rows], { type: "text/csv;charset=utf-8;" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `imu_kayma_${Date.now()}.csv`;
+      a.download = `imu_kayma_v2_${Date.now()}.csv`;
       a.click();
       URL.revokeObjectURL(url);
     }
@@ -283,5 +341,4 @@
     document.getElementById("btnDownload").addEventListener("click", downloadCSV);
   </script>
 </body>
-
 </html>
